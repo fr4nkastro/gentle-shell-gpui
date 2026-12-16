@@ -198,6 +198,8 @@ pub(super) struct ModelInfo {
     pub(super) reasoning: bool,
     /// `input` lists `"image"` (assumed when Pi does not say).
     pub(super) images: bool,
+    /// `$input/$output` per million tokens; `None` without a price.
+    pub(super) price: Option<String>,
 }
 
 impl ModelInfo {
@@ -215,6 +217,12 @@ impl ModelInfo {
             images: value["input"]
                 .as_array()
                 .is_none_or(|input| input.iter().any(|kind| kind == "image")),
+            price: value["cost"]["input"].as_f64().and_then(|input| {
+                gentle_core::profiles::format_model_price(
+                    input,
+                    value["cost"]["output"].as_f64().unwrap_or(0.),
+                )
+            }),
         })
     }
 }
@@ -375,7 +383,11 @@ pub(super) struct ExtensionUi {
 #[derive(Default)]
 pub(super) struct TurnActivity {
     pub(super) phase: Option<&'static str>,
-    pub(super) queued: usize,
+    /// Messages waiting behind the turn (`queue_update`), in delivery order.
+    pub(super) queue: Vec<gentle_core::message_queue::QueuedMessage>,
+    /// The backend an edit of a queued message waits on for `clear_queue`
+    /// (see `SessionView::edit_waiting`).
+    pub(super) editing: Option<WeakLink>,
     pub(super) jobs: Vec<gentle_core::gentle_state::Job>,
     /// `bash_background`/`monitor` commands by tool call, to label their jobs.
     pub(super) job_commands: HashMap<String, String>,
