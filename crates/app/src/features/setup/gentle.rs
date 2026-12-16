@@ -26,7 +26,9 @@ pub struct LauncherVersion {
     pub home_dir: Option<PathBuf>,
 }
 
-/// `gentle-shell 4.6.0` / `pi 1.5.0|not found` / `home <mode> <dir>`.
+/// `gentle-shell 4.6.0` / `pi 1.5.0|not found` / `home <mode> <dir>`, or a
+/// bare `1.7.0` alone (gentle-ai's managed launcher).
+///
 pub fn parse_launcher_version(text: &str) -> Option<LauncherVersion> {
     let mut version = LauncherVersion {
         gentle_shell: String::new(),
@@ -44,6 +46,17 @@ pub fn parse_launcher_version(text: &str) -> Option<LauncherVersion> {
             version.home_mode = Some(mode.to_string());
             version.home_dir =
                 Some(PathBuf::from(dir.trim())).filter(|d| !d.as_os_str().is_empty());
+        }
+    }
+    if version.gentle_shell.is_empty() {
+        // The managed supervisor launcher prints only its version, alone.
+        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+        if let (Some(only), None) = (lines.next(), lines.next())
+            && only.starts_with(|c: char| c.is_ascii_digit())
+            && !only.contains(char::is_whitespace)
+            && parse_version(only).is_some()
+        {
+            version.gentle_shell = only.to_string();
         }
     }
     (!version.gentle_shell.is_empty()).then_some(version)
@@ -661,6 +674,13 @@ mod tests {
         let none = parse_launcher_version("gentle-shell 4.6.0\npi not found\n").unwrap();
         assert_eq!(none.pi, None);
         assert_eq!(parse_launcher_version(""), None);
+        // The managed supervisor launcher prints only its version.
+        let bare = parse_launcher_version("1.7.0\n").unwrap();
+        assert_eq!(bare.gentle_shell, "1.7.0");
+        assert_eq!((bare.pi, bare.home_dir), (None, None));
+        // Anything else that isn't a version stays unparsed.
+        assert_eq!(parse_launcher_version("command not found"), None);
+        assert_eq!(parse_launcher_version("1.7\nboom"), None);
     }
 
     #[test]
