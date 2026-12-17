@@ -783,6 +783,12 @@ pub fn launcher_home() -> Option<String> {
     Some(version.home_dir?.to_string_lossy().into_owned())
 }
 
+/// The agent dir a `gentle-shell --version` text names, if any.
+pub fn version_home(text: &str) -> Option<String> {
+    let version = gentle::parse_launcher_version(text)?;
+    Some(version.home_dir?.to_string_lossy().into_owned())
+}
+
 /// The diagram renderer (merman's CLI) the Markdown preview draws Mermaid
 /// with, once installed. Not part of the app: downloaded on demand.
 pub fn diagram_renderer() -> Option<PathBuf> {
