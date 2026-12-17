@@ -467,6 +467,7 @@ impl SessionView {
         // Asked again of the new backend: until it answers, the tab runs no
         // known version.
         self.backend.version = None;
+        self.homes = None;
         self.backend.startup = crate::features::diagnostics::StartupClock::start();
         self.models.loaded = false;
         // This tab now has a backend of its own to ask: the previous one's
@@ -703,8 +704,15 @@ impl SessionView {
             // before (`--version` is a cold Node start).
             let probe = {
                 let runs_on = runs_on.clone();
-                cx.background_executor()
-                    .spawn(async move { crate::features::backend::shell_version(&runs_on, &spec) })
+                cx.background_executor().spawn(async move {
+                    let homes = crate::features::backend::tab_homes(&runs_on, || {
+                        pi_rpc::version_output(&spec)
+                    });
+                    (
+                        crate::features::backend::shell_version(&runs_on, &spec),
+                        homes,
+                    )
+                })
             };
             let ok = this.update(cx, |this, cx| {
                 this.backend.status = BackendStatus::Ready(link);
@@ -726,9 +734,10 @@ impl SessionView {
             let version = {
                 let (this, mut cx) = (this.clone(), cx.clone());
                 async move {
-                    let version = probe.await;
+                    let (version, homes) = probe.await;
                     let _ = this.update(&mut cx, |this, cx| {
                         this.backend.version = version;
+                        this.homes = homes;
                         cx.notify();
                     });
                 }

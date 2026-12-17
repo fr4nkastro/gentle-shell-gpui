@@ -73,6 +73,8 @@ pub fn use_backend_homes(homes: Option<Homes>) {
 /// (`~/.pi/agent` → `~/.pi/gentle-ai`).
 pub fn backend_homes(agent: PathBuf) -> Homes {
     let config = match agent.parent() {
+        // gentle-ai's managed install keeps it in `<install>/config`.
+        Some(root) if managed_manifest(root).is_some() => root.join("config"),
         Some(prefix) => {
             let bundled = prefix.join("config").join("gentle-ai");
             let self_contained = bundled.is_dir()
@@ -90,6 +92,74 @@ pub fn backend_homes(agent: PathBuf) -> Homes {
     Homes { agent, config }
 }
 
+/// The managed-install schema gentle-ai writes in `<install>/installation.json`.
+const MANAGED_SCHEMA: &str = "gentle-shell-user-install/v1";
+
+/// The `Agent` dir a managed root's `installation.json` names (`None` inside
+/// when it names none), when `root` is a managed root.
+fn managed_manifest(root: &Path) -> Option<Option<String>> {
+    let text = crate::launch::read_bounded_file(&root.join("installation.json"), 4096)?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let field = |upper: &str, lower: &str| {
+        value
+            .get(upper)
+            .or_else(|| value.get(lower))
+            .and_then(serde_json::Value::as_str)
+    };
+    (field("Schema", "schema")? == MANAGED_SCHEMA)
+        .then(|| field("Agent", "agent").map(str::to_string))
+}
+
+/// The homes of gentle-ai's managed install in a distro, read from this
+/// computer: `home` is the distro's `$HOME` as this computer reaches it
+/// (`\\wsl.localhost\<distro>\home\<user>`) and `host` maps a path the
+/// distro wrote (a registry target, an `Agent` dir) to this computer's
+/// view. Like the launcher's own discovery: the registry's installs newest
+/// first, then `~/.local/share/gentle-shell/install`, the first with a valid
+/// `installation.json` winning; its agent is `<install>/agent` (or the
+/// manifest's `Agent`) and its config `<install>/config`.
+pub fn distro_managed_homes(home: &Path, host: &dyn Fn(&str) -> PathBuf) -> Option<Homes> {
+    let mut targets: Vec<String> = Vec::new();
+    let registry = home.join(".gentle-ai").join("shell-installs.json");
+    if let Some(text) = crate::launch::read_bounded_file(&registry, 1 << 20)
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+        && value.get("schema").and_then(serde_json::Value::as_str)
+            == Some("gentle-ai.shell-installs/v1")
+        && let Some(installs) = value.get("installs").and_then(serde_json::Value::as_array)
+    {
+        let mut entries: Vec<_> = installs
+            .iter()
+            .filter_map(|entry| {
+                let target = entry.get("target")?.as_str()?.to_string();
+                let at = entry
+                    .get("updated_at")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(crate::launch::rfc3339_instant);
+                Some((at, target))
+            })
+            .collect();
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+        targets.extend(entries.into_iter().map(|(_, target)| target));
+    }
+    let default = home
+        .join(".local")
+        .join("share")
+        .join("gentle-shell")
+        .join("install");
+    let roots = targets.iter().map(|target| host(target)).chain([default]);
+    for root in roots {
+        let Some(agent) = managed_manifest(&root) else {
+            continue;
+        };
+        let agent = agent.map_or_else(|| root.join("agent"), |dir| host(&dir));
+        return Some(Homes {
+            config: root.join("config"),
+            agent,
+        });
+    }
+    None
+}
+
 /// Order: the backend's homes when agents run there ([`use_backend_homes`]),
 /// gentle-ai's managed install (its own homes, whatever the app
 /// inherited), then `--link`, `--isolated`, `--home <dir>` (from
@@ -103,6 +173,11 @@ pub fn resolve_homes() -> Homes {
     {
         return homes;
     }
+    resolve_native_homes()
+}
+
+/// This computer's homes regardless of the saved backend override.
+pub fn resolve_native_homes() -> Homes {
     memo_by_stamp(&HOMES, &launcher_config_path(), resolve_homes_uncached)
 }
 
@@ -498,6 +573,17 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     #[test]
+    fn native_homes_ignore_a_saved_backend_override() {
+        let mut override_homes = BACKEND_HOMES.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = override_homes.clone();
+        let other = backend_homes(std::env::temp_dir().join("other-backend-agent"));
+        *override_homes = Some(other.clone());
+        assert_eq!(resolve_native_homes(), resolve_homes_uncached());
+        assert_eq!(*override_homes, Some(other));
+        *override_homes = previous;
+    }
+
+    #[test]
     fn standalone_config_is_adopted_once_without_overwriting() {
         let root = std::env::temp_dir().join(format!("gs-adopt-{}", std::process::id()));
         let (legacy, target) = (root.join("old"), root.join("new"));
@@ -583,6 +669,98 @@ mod tests {
         let linked = root.join("linked").join(".pi");
         assert_eq!(homes(&linked), linked.join("gentle-ai"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    const REGISTRY: &str = "gentle-ai.shell-installs/v1";
+    const MANIFEST: &str = "gentle-shell-user-install/v1";
+
+    fn install_at(root: &Path, agent: Option<&Path>) {
+        let agent = agent.map_or(String::new(), |a| {
+            format!(
+                r#", "Agent": {}"#,
+                serde_json::Value::from(a.to_string_lossy())
+            )
+        });
+        write(
+            &root.join("installation.json"),
+            &format!(r#"{{"Schema": "{MANIFEST}", "Mode": "separate"{agent}}}"#),
+        );
+    }
+
+    fn register(home: &Path, installs: &[(&Path, &str)]) {
+        let entries: Vec<_> = installs
+            .iter()
+            .map(|(target, at)| {
+                serde_json::json!({"target": target, "mode": "separate",
+                    "channel": "stable", "updated_at": at})
+            })
+            .collect();
+        write(
+            &home.join(".gentle-ai").join("shell-installs.json"),
+            &serde_json::json!({"schema": REGISTRY, "installs": entries}).to_string(),
+        );
+    }
+
+    #[test]
+    fn a_managed_root_keeps_its_config_in_the_install_not_under_gentle_ai() {
+        let root = scratch("managed-root");
+        let install = root.join("install-2");
+        install_at(&install, None);
+        let homes = backend_homes(install.join("agent"));
+        assert_eq!(homes.agent, install.join("agent"));
+        assert_eq!(homes.config, install.join("config"));
+
+        // Not a managed root: a schema that isn't gentle-ai's changes nothing.
+        let other = root.join("other");
+        write(&other.join("installation.json"), r#"{"Schema": "x/v1"}"#);
+        assert_eq!(
+            backend_homes(other.join("agent")).config,
+            other.join("gentle-ai")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_distros_managed_install_is_found_through_its_registry() {
+        let home = scratch("distro-home");
+        let (old, new) = (
+            home.join("share").join("install"),
+            home.join("share").join("install-2"),
+        );
+        install_at(&old, None);
+        install_at(&new, Some(&new.join("agent")));
+        register(
+            &home,
+            &[
+                (old.as_path(), "2026-01-01T00:00:00Z"),
+                (new.as_path(), "2026-02-01T00:00:00Z"),
+            ],
+        );
+        let homes = distro_managed_homes(&home, &|p| PathBuf::from(p)).unwrap();
+        assert_eq!(homes.agent, new.join("agent"));
+        assert_eq!(homes.config, new.join("config"));
+
+        // The newest one is broken: the working older one is used.
+        std::fs::remove_file(new.join("installation.json")).unwrap();
+        let homes = distro_managed_homes(&home, &|p| PathBuf::from(p)).unwrap();
+        assert_eq!(homes.config, old.join("config"));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_distros_default_install_needs_no_registry_and_none_means_none() {
+        let home = scratch("distro-default");
+        assert_eq!(distro_managed_homes(&home, &|p| PathBuf::from(p)), None);
+        let install = home
+            .join(".local")
+            .join("share")
+            .join("gentle-shell")
+            .join("install");
+        install_at(&install, None);
+        let homes = distro_managed_homes(&home, &|p| PathBuf::from(p)).unwrap();
+        assert_eq!(homes.agent, install.join("agent"));
+        assert_eq!(homes.config, install.join("config"));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     fn set_mtime(path: &Path, secs: u64) {
