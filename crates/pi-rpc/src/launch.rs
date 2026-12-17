@@ -490,7 +490,7 @@ fn bundled_candidates(
 
 /// Read a regular (non-symlink) UTF-8 file up to `max_bytes`, avoiding
 /// unbounded reads or blocking on special files.
-fn read_bounded_file(path: &Path, max_bytes: u64) -> Option<String> {
+pub(crate) fn read_bounded_file(path: &Path, max_bytes: u64) -> Option<String> {
     use std::io::Read as _;
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() || meta.len() > max_bytes {
@@ -633,8 +633,7 @@ fn unix_registered_managed_targets(home: &Path) -> Vec<PathBuf> {
 /// (`2026-12-08T10:00:00.5Z`, or with a `±hh:mm` offset), as seconds since
 /// the epoch and nanoseconds, so that one written with a fraction of a second
 /// and one without compare as instants, not as text.
-#[cfg(any(unix, test))]
-fn rfc3339_instant(text: &str) -> Option<(i64, u32)> {
+pub(crate) fn rfc3339_instant(text: &str) -> Option<(i64, u32)> {
     let number = |part: &str| -> Option<i64> {
         (!part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
             .then(|| part.parse().ok())
