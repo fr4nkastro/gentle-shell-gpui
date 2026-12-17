@@ -26,8 +26,14 @@ pub struct Env {
 }
 
 impl Env {
-    pub(super) fn resolve(cwd: PathBuf) -> Self {
-        let homes = pi_rpc::resolve_homes();
+    /// `tab` is the homes bound to the screen's tab (`None` outside a tab,
+    /// where the saved backend's apply); a tab whose homes aren't resolved
+    /// yet has no environment: it never falls back to the global homes.
+    pub(super) fn resolve(cwd: PathBuf, tab: Option<Option<pi_rpc::Homes>>) -> Option<Self> {
+        let homes = match tab {
+            Some(bound) => bound?,
+            None => pi_rpc::resolve_homes(),
+        };
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
@@ -35,13 +41,13 @@ impl Env {
         let package_root = pi_rpc::resolve_backend(&cwd)
             .ok()
             .and_then(|spec| pi_rpc::gentle_pi_root(&spec));
-        Self {
+        Some(Self {
             cwd,
             agent_home: homes.agent,
             config_home: homes.config,
             home,
             package_root,
-        }
+        })
     }
 
     pub(super) fn profiles_path(&self) -> PathBuf {
@@ -61,6 +67,25 @@ impl Env {
             AgentSource::Project => self.cwd.join(".pi").join("subagents.json"),
             _ => self.agent_home.join("subagents.json"),
         }
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn a_tab_reads_its_bound_homes_and_never_the_global_ones_while_unresolved() {
+        let bound = pi_rpc::backend_homes(PathBuf::from("tab-agent"));
+        let env = Env::resolve(PathBuf::from("w"), Some(Some(bound.clone()))).unwrap();
+        assert_eq!(
+            (env.agent_home, env.config_home),
+            (bound.agent, bound.config)
+        );
+        assert!(Env::resolve(PathBuf::from("w"), Some(None)).is_none());
+        let global = pi_rpc::resolve_homes();
+        let env = Env::resolve(PathBuf::from("w"), None).unwrap();
+        assert_eq!(env.agent_home, global.agent);
     }
 }
 
