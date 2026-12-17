@@ -576,18 +576,56 @@ pub fn agent_settings(choice: &Backend) -> Option<String> {
 /// Without a `home` (gentle-ai's managed launcher prints only a bare
 /// version) the distro's managed install gives them ([`managed_homes`]).
 pub fn use_home(choice: &Backend, home: Option<&str>) {
-    let homes = matches!(choice, Backend::Wsl { .. })
-        .then(|| {
-            home.map(|dir| PathBuf::from(choice.host_path(dir)))
-                .filter(|dir| dir.is_dir())
-                .map(pi_rpc::backend_homes)
-                .or_else(|| managed_homes(choice))
-        })
-        .flatten();
+    let homes = wsl_homes(choice, home);
     if let Ok(mut homes_of) = HOMES_OF.lock() {
         *homes_of = homes.is_some().then(|| choice.clone());
     }
     pi_rpc::use_backend_homes(homes);
+}
+
+/// The homes of the WSL distro `choice` given the agent dir its version
+/// named (`home`), `None` for any other backend.
+fn wsl_homes(choice: &Backend, home: Option<&str>) -> Option<pi_rpc::Homes> {
+    matches!(choice, Backend::Wsl { .. })
+        .then(|| {
+            homes_from(home.map(|dir| PathBuf::from(choice.host_path(dir))), || {
+                managed_homes(choice)
+            })
+        })
+        .flatten()
+}
+
+/// The Gentle Shell homes a tab bound to `choice` reads, from the version
+/// text its launcher printed (asked only for a WSL distro). A local tab reads
+/// this computer's own, never the saved backend's; a command backend's are
+/// not reachable.
+pub fn tab_homes(
+    choice: &Backend,
+    version: impl FnOnce() -> Option<String>,
+) -> Option<pi_rpc::Homes> {
+    match choice {
+        Backend::Local => Some(pi_rpc::resolve_native_homes()),
+        Backend::Wsl { .. } => {
+            let home = version()
+                .as_deref()
+                .and_then(crate::features::setup::version_home);
+            wsl_homes(choice, home.as_deref())
+        }
+        Backend::Command { .. } => None,
+    }
+}
+
+/// A named home that is a directory gives the homes; one that isn't gives
+/// none (the launcher said where, and nothing is there). Only a launcher
+/// that named no home falls back to `managed`.
+fn homes_from(
+    named: Option<PathBuf>,
+    managed: impl FnOnce() -> Option<pi_rpc::Homes>,
+) -> Option<pi_rpc::Homes> {
+    match named {
+        Some(dir) => dir.is_dir().then(|| pi_rpc::backend_homes(dir)),
+        None => managed(),
+    }
 }
 
 /// The homes of gentle-ai's managed install in the WSL distro `choice`, as
@@ -1027,6 +1065,38 @@ mod tests {
         assert_eq!(probe.join().unwrap().as_deref(), Some("stale"));
         let fresh = cache.get_or_probe(&"wsl".to_string(), || Some("fresh".to_string()));
         assert_eq!(fresh.as_deref(), Some("fresh"));
+    }
+
+    #[test]
+    fn a_named_home_that_is_not_a_directory_gives_no_homes_and_skips_managed() {
+        let dir = std::env::temp_dir().join(format!("gs-homes-from-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let managed = pi_rpc::backend_homes(dir.join("managed"));
+        let missing = homes_from(Some(dir.join("gone")), || panic!("managed asked"));
+        let named = homes_from(Some(dir.clone()), || panic!("managed asked"));
+        let none = homes_from(None, || Some(managed.clone()));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(missing, None);
+        assert_eq!(named, Some(pi_rpc::backend_homes(dir)));
+        assert_eq!(none, Some(managed));
+    }
+
+    #[test]
+    fn a_tab_reads_the_homes_of_the_backend_it_runs_on() {
+        let asked = || -> Option<String> { panic!("only a WSL distro asks its version") };
+        assert_eq!(
+            tab_homes(&Backend::Local, asked),
+            Some(pi_rpc::resolve_native_homes())
+        );
+        let command = Backend::Command {
+            prefix: vec!["docker".into()],
+        };
+        assert_eq!(tab_homes(&command, asked), None);
+    }
+
+    #[test]
+    fn only_a_wsl_distro_has_homes_of_its_own() {
+        assert_eq!(wsl_homes(&Backend::Local, Some("/tmp")), None);
     }
 
     /// Another machine's folder joins with `/` on every computer (a Windows

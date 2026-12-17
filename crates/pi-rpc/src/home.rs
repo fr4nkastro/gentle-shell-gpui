@@ -173,6 +173,11 @@ pub fn resolve_homes() -> Homes {
     {
         return homes;
     }
+    resolve_native_homes()
+}
+
+/// This computer's homes regardless of the saved backend override.
+pub fn resolve_native_homes() -> Homes {
     memo_by_stamp(&HOMES, &launcher_config_path(), resolve_homes_uncached)
 }
 
@@ -566,6 +571,17 @@ mod tests {
     use super::*;
     use std::fs::File;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn native_homes_ignore_a_saved_backend_override() {
+        let mut override_homes = BACKEND_HOMES.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = override_homes.clone();
+        let other = backend_homes(std::env::temp_dir().join("other-backend-agent"));
+        *override_homes = Some(other.clone());
+        assert_eq!(resolve_native_homes(), resolve_homes_uncached());
+        assert_eq!(*override_homes, Some(other));
+        *override_homes = previous;
+    }
 
     #[test]
     fn standalone_config_is_adopted_once_without_overwriting() {

@@ -201,6 +201,9 @@ pub struct SessionView {
     /// Where this tab's agent runs (`features::backend`), fixed when it
     /// first starts so a restart resumes its conversation in the same place.
     runs_on: Option<gentle_core::backend::Backend>,
+    /// The Gentle Shell homes of the backend this tab runs on, bound when it
+    /// starts; `None` until resolved (or when not reachable from here).
+    homes: Option<pi_rpc::Homes>,
     /// This conversation is on screen with nothing over the window (the
     /// workspace says so): its web views may show.
     web_shown: bool,
@@ -569,6 +572,7 @@ impl SessionView {
             genui_mode: crate::features::genui::mode::mode(cx),
             canvas: None,
             runs_on: None,
+            homes: None,
             web_shown: false,
             stream_pace: Default::default(),
             remote: None,
@@ -891,6 +895,12 @@ impl SessionView {
         self.runs_on
             .clone()
             .unwrap_or_else(|| crate::features::backend::for_tab(&self.cwd))
+    }
+
+    /// The homes bound to this tab's backend; `None` while unresolved. Never
+    /// the saved backend's: that belongs to screens with no tab.
+    pub(crate) fn tab_homes(&self) -> Option<pi_rpc::Homes> {
+        self.homes.clone()
     }
 
     /// A restored fork origin must run on the same backend as its source.
