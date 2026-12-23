@@ -608,17 +608,37 @@ pub fn agent_settings(choice: &Backend) -> Option<String> {
 /// the app's Gentle Shell home when this computer reaches it (a WSL
 /// distro's, through `\\wsl.localhost`), so Configuration, sessions and
 /// usage read the files the agents use; this computer's own otherwise.
+///
+/// Without a `home` (gentle-ai's managed launcher prints only a bare
+/// version) the distro's managed install gives them ([`managed_homes`]).
 pub fn use_home(choice: &Backend, home: Option<&str>) {
     let homes = matches!(choice, Backend::Wsl { .. })
-        .then_some(home)
-        .flatten()
-        .map(|dir| PathBuf::from(choice.host_path(dir)))
-        .filter(|dir| dir.is_dir())
-        .map(pi_rpc::backend_homes);
+        .then(|| {
+            home.map(|dir| PathBuf::from(choice.host_path(dir)))
+                .filter(|dir| dir.is_dir())
+                .map(pi_rpc::backend_homes)
+                .or_else(|| managed_homes(choice))
+        })
+        .flatten();
     if let Ok(mut homes_of) = HOMES_OF.lock() {
         *homes_of = homes.is_some().then(|| choice.clone());
     }
     pi_rpc::use_backend_homes(homes);
+}
+
+/// The homes of gentle-ai's managed install in the WSL distro `choice`, as
+/// this computer reaches them: its registry and `installation.json` are read
+/// through `\\wsl.localhost` from the distro's `$HOME`. Blocking.
+fn managed_homes(choice: &Backend) -> Option<pi_rpc::Homes> {
+    let (ok, home) = run(choice, "sh", &["-c", r#"printf %s "$HOME""#])?;
+    let home = home.trim();
+    if !ok || !home.starts_with('/') {
+        return None;
+    }
+    let homes = pi_rpc::distro_managed_homes(Path::new(&choice.host_path(home)), &|path| {
+        PathBuf::from(choice.host_path(path))
+    })?;
+    homes.agent.is_dir().then_some(homes)
 }
 
 /// Each backend's login PATH, asked once and kept.
