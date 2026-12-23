@@ -99,6 +99,36 @@ fn machine_text(cx: &App, key: &'static str, machine: &str) -> String {
     language::text(cx, key).replace("{machine}", machine)
 }
 
+#[cfg(test)]
+mod account_scope_tests {
+    use super::account_agent;
+    use std::path::PathBuf;
+
+    #[test]
+    fn tab_waits_for_its_agent_home_but_global_screen_keeps_its_default() {
+        let global = || PathBuf::from("global-agent");
+        assert_eq!(account_agent(None, true, global), None);
+        assert_eq!(
+            account_agent(None, false, global),
+            Some(PathBuf::from("global-agent"))
+        );
+        assert_eq!(
+            account_agent(Some(PathBuf::from("tab-agent")), true, global),
+            Some(PathBuf::from("tab-agent"))
+        );
+    }
+}
+
+/// A tab must wait for its own environment; only a global screen may use
+/// the process-global home before an environment has loaded.
+fn account_agent(
+    agent: Option<PathBuf>,
+    in_tab: bool,
+    global: impl FnOnce() -> PathBuf,
+) -> Option<PathBuf> {
+    agent.or_else(|| (!in_tab).then(global))
+}
+
 /// What the screen does once one of its config writes lands.
 type Then = Box<dyn FnOnce(&mut ProfilesView, &SetConfigResult, &mut Context<ProfilesView>)>;
 
@@ -260,6 +290,9 @@ pub struct ProfilesView {
     /// The profile the tab's session is bound to (see
     /// [`SessionView::session_profile`]).
     in_session: Option<String>,
+    /// The tab's homes weren't resolved when the files were last wanted:
+    /// read again once they are.
+    homes_pending: bool,
     /// Gentle Shell's Claude account per profile (names only), when its
     /// `claude-profile-accounts.json` exists and reads.
     claude_accounts: Option<ClaudeAccounts>,
@@ -447,6 +480,7 @@ impl ProfilesView {
             notices: Vec::new(),
             pi_default: None,
             in_session,
+            homes_pending: false,
             claude_accounts: None,
             _accounts_read: Task::ready(()),
             selected: None,
@@ -619,8 +653,9 @@ impl ProfilesView {
     /// nothing.
     fn read_claude_accounts(&mut self, cx: &mut Context<Self>) {
         let agent = self.env.as_ref().map(|env| env.agent_home.clone());
+        let in_tab = self.session.is_some();
         let job = cx.background_executor().spawn(async move {
-            let agent = agent.unwrap_or_else(|| pi_rpc::resolve_homes().agent);
+            let agent = account_agent(agent, in_tab, || pi_rpc::resolve_homes().agent)?;
             read_claude_accounts(&agent).and_then(Result::ok)
         });
         self._accounts_read = cx.spawn(async move |this, cx| {
@@ -639,6 +674,10 @@ impl ProfilesView {
         let Some(session) = self.session.clone() else {
             return;
         };
+        if self.homes_pending && session.read(cx).tab_homes().is_some() {
+            self.homes_pending = false;
+            self.reload(cx);
+        }
         let in_session = session.read(cx).session_profile().map(str::to_string);
         if in_session != self.in_session {
             self.in_session = in_session;
@@ -684,6 +723,15 @@ impl ProfilesView {
                 cx.notify();
             }
         }
+    }
+
+    /// The homes bound to this screen's tab: `None` outside a tab (the saved
+    /// backend's apply), `Some(None)` while the tab's aren't resolved, which
+    /// is remembered so the files are read once they are.
+    fn tab_homes(&mut self, cx: &App) -> Option<Option<pi_rpc::Homes>> {
+        let tab = self.session.as_ref().map(|s| s.read(cx).tab_homes());
+        self.homes_pending = self.env.is_none() && tab == Some(None);
+        tab
     }
 
     /// Run `f` with the RPC stores and the tab's session as their port; `None`
@@ -760,15 +808,18 @@ impl ProfilesView {
         }
         let env = self.env.clone();
         let cwd = self.cwd.clone();
+        let tab = self.tab_homes(cx);
         self.run_io(
             cx,
             move || {
-                let env = env.unwrap_or_else(|| Env::resolve(cwd));
+                let Some(env) = env.or_else(|| Env::resolve(cwd, tab)) else {
+                    return (None, full.then(Vec::new), None);
+                };
                 let names = full.then(|| assignment_names(&discover_agents(&env)));
                 let pi_default = read_orchestrator_settings(&env.settings_path());
-                (env, names, pi_default)
+                (Some(env), names, pi_default)
             },
-            |this, (env, names, pi_default), cx| this.agents_read(Some(env), names, pi_default, cx),
+            |this, (env, names, pi_default), cx| this.agents_read(env, names, pi_default, cx),
         );
     }
 
@@ -800,14 +851,15 @@ impl ProfilesView {
         }
         let env = self.env.clone();
         let cwd = self.cwd.clone();
+        let tab = self.tab_homes(cx);
         self.run_io(
             cx,
             move || {
-                let env = env.unwrap_or_else(|| Env::resolve(cwd));
-                let names = reported_names(&definitions, Some(&env));
+                let env = env.or_else(|| Env::resolve(cwd, tab));
+                let names = reported_names(&definitions, env.as_ref());
                 (env, Some(names), pi_default)
             },
-            |this, (env, names, pi_default), cx| this.agents_read(Some(env), names, pi_default, cx),
+            |this, (env, names, pi_default), cx| this.agents_read(env, names, pi_default, cx),
         );
     }
 
@@ -820,6 +872,7 @@ impl ProfilesView {
     ) {
         if env.is_some() {
             self.env = env;
+            self.read_claude_accounts(cx);
         }
         self.pi_default = pi_default;
         if let Some(names) = names {
@@ -1076,15 +1129,19 @@ impl ProfilesView {
     fn reload_files(&mut self, cx: &mut Context<Self>) {
         let env = self.env.clone();
         let cwd = self.cwd.clone();
+        let tab = self.tab_homes(cx);
         self.run_io(
             cx,
             move || {
-                let env = env.unwrap_or_else(|| Env::resolve(cwd));
+                let env = env.or_else(|| Env::resolve(cwd, tab))?;
                 let loaded = load_screen(&env);
-                (env, loaded)
+                Some((env, loaded))
             },
-            |this, (env, loaded), cx| {
+            |this, found, cx| {
+                // Unresolved tab homes: wait for them, read nothing global.
+                let Some((env, loaded)) = found else { return };
                 this.env = Some(env);
+                this.read_claude_accounts(cx);
                 match loaded {
                     Err(error) => {
                         this.loading = false;
