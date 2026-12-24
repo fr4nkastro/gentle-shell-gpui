@@ -380,14 +380,17 @@ pub const UNDO_CLOSE_SECS: u64 = 300;
 
 /// The variables a local tab's agent may be given (`launch.env`), as the
 /// app sets them per tab: its Agent UI mode, where design pages open, the
-/// canvas it works on, and the app's instance record. Any other is refused:
+/// canvas it works on, the app's instance record, and the WSL Engram port.
+/// Any other is refused:
 /// never `NODE_OPTIONS`, `LD_PRELOAD` or the like. The app's tests check
 /// they match its own names.
-pub const LAUNCH_ENV: [&str; 4] = [
+pub const LAUNCH_ENV: [&str; 6] = [
     "GENTLE_UI_MODE",
     "GENTLE_DESIGN_OPEN_BROWSER",
     "GENTLE_CANVAS_FILE",
     "GENTLE_SHELL_GPUI_INSTANCE",
+    "ENGRAM_PORT",
+    "ENGRAM_URL",
 ];
 
 /// The generative UI's event prompt (`gentle_core::genui::EVENT_COMMAND`,
@@ -444,7 +447,7 @@ impl Launch {
                 "a launch's {field} must be a list of up to {LAUNCH_LIMIT} entries"
             )),
         };
-        let env = list("env")?
+        let env: Vec<(String, String)> = list("env")?
             .iter()
             .map(|pair| match pair.as_array().map(Vec::as_slice) {
                 Some([key, value]) => {
@@ -463,6 +466,39 @@ impl Launch {
                 _ => Err("a launch's env entries are [name, value]".to_string()),
             })
             .collect::<Result<_, _>>()?;
+        // The desktop's per-distro port plan can request a local port and
+        // clear an existing URL so gentle-engram uses that port. Never accept
+        // an arbitrary endpoint (or a token), and reject ambiguous duplicates.
+        let mut engram_port = false;
+        let mut clear_engram_url = false;
+        for (key, value) in &env {
+            match key.as_str() {
+                "ENGRAM_PORT" => {
+                    if engram_port {
+                        return Err("ENGRAM_PORT may appear only once".into());
+                    }
+                    if value.is_empty()
+                        || !value.bytes().all(|byte| byte.is_ascii_digit())
+                        || !value.parse::<u16>().is_ok_and(|port| port > 0)
+                    {
+                        return Err("ENGRAM_PORT must be a decimal port from 1 to 65535".into());
+                    }
+                    engram_port = true;
+                }
+                "ENGRAM_URL" => {
+                    if clear_engram_url || !value.is_empty() {
+                        return Err(
+                            "ENGRAM_URL may only appear once, empty, to use ENGRAM_PORT".into()
+                        );
+                    }
+                    clear_engram_url = true;
+                }
+                _ => {}
+            }
+        }
+        if clear_engram_url && !engram_port {
+            return Err("an empty ENGRAM_URL requires ENGRAM_PORT".into());
+        }
         let texts = |field: &str, what: &str| -> Result<Vec<String>, String> {
             list(field)?.iter().map(|item| text(item, what)).collect()
         };
@@ -4453,6 +4489,78 @@ mod tests {
             DeviceMessage::parse(&json!({"type": "open", "id": "o", "cwd": "/x", "launch": {}}))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn wsl_engram_port_launch_round_trips_for_open_and_restart() {
+        for env in [
+            vec![("ENGRAM_PORT".into(), "7438".into())],
+            vec![
+                ("GENTLE_UI_MODE".into(), "full".into()),
+                ("ENGRAM_PORT".into(), "7439".into()),
+                ("ENGRAM_URL".into(), String::new()),
+            ],
+        ] {
+            let launch = Launch {
+                env,
+                ..Default::default()
+            };
+            assert_eq!(Launch::parse(&launch.to_json()).unwrap(), launch);
+            let Ok(DeviceMessage::Open {
+                launch: Some(got), ..
+            }) = DeviceMessage::parse(&open_with("o1", "/home/me/web", &launch, None))
+            else {
+                panic!("WSL open refused");
+            };
+            assert_eq!(got, launch);
+            let Ok(DeviceMessage::Restart {
+                launch: Some(got), ..
+            }) = DeviceMessage::parse(&restart("ab", "/home/me/web", Some(&launch), None))
+            else {
+                panic!("WSL restart refused");
+            };
+            assert_eq!(got, launch);
+        }
+        for value in ["1", "65535"] {
+            assert!(Launch::parse(&json!({"env":[["ENGRAM_PORT",value]]})).is_ok());
+        }
+    }
+
+    #[test]
+    fn wsl_engram_launch_rejects_invalid_ports_urls_and_tokens() {
+        for value in [
+            "", "0", "65536", "-1", "+7438", " 7438", "7438\n", "0x1d0e", "abc",
+        ] {
+            assert!(Launch::parse(&json!({"env":[["ENGRAM_PORT",value]]})).is_err());
+        }
+        for env in [
+            json!([["ENGRAM_URL", ""]]),
+            json!([
+                ["ENGRAM_PORT", "7438"],
+                ["ENGRAM_URL", "https://example.invalid"]
+            ]),
+            json!([
+                ["ENGRAM_PORT", "7438"],
+                ["ENGRAM_URL", "http://127.0.0.1:7437"]
+            ]),
+            json!([["ENGRAM_PORT", "7438"], ["ENGRAM_PORT", "7439"]]),
+            json!([
+                ["ENGRAM_PORT", "7438"],
+                ["ENGRAM_URL", ""],
+                ["ENGRAM_URL", ""]
+            ]),
+            json!([["ENGRAM_PORT", "7438"], ["ENGRAM_HTTP_TOKEN", "token"]]),
+            json!([["ENGRAM_PORT", "7438"], ["LD_PRELOAD", "/x.so"]]),
+        ] {
+            let launch = json!({"env":env});
+            assert!(Launch::parse(&launch).is_err());
+            assert!(
+                DeviceMessage::parse(&json!({
+                    "type":"open","id":"o","cwd":"/x","launch":launch
+                }))
+                .is_err()
+            );
+        }
     }
 
     /// The widget record the backend writes for one Desktop document.

@@ -5154,6 +5154,24 @@ mod tests {
         assert!(!wire::LAUNCH_ENV.contains(&"GENTLE_SHELL_GPUI_GIT_OWNER"));
     }
 
+    #[test]
+    fn a_wsl_server_passes_the_desktops_validated_engram_port_to_its_child() {
+        let launch = Launch::parse(&json!({
+            "env": [["ENGRAM_PORT", "7438"], ["ENGRAM_URL", ""]]
+        }))
+        .expect("desktop's port plan is valid");
+        let mut env = vec![("EXISTING".into(), "kept".into())];
+        Server::apply_agent_env(&mut env, Some(&launch), true, |_| None);
+        assert_eq!(
+            env,
+            vec![
+                ("EXISTING".into(), "kept".into()),
+                ("ENGRAM_PORT".into(), "7438".into()),
+                ("ENGRAM_URL".into(), "".into()),
+            ]
+        );
+    }
+
     /// Inside WSL, the instance record a desktop app gives its agent is a
     /// Windows path its Windows commands read: WSL forwards it to them
     /// untranslated, after what the server's own WSLENV already forwards,

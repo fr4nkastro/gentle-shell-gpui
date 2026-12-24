@@ -189,13 +189,16 @@ fn plan(choice: &Backend) -> Plan {
     }
 }
 
+pub const PORT_ENV: &str = "ENGRAM_PORT";
+pub const URL_ENV: &str = "ENGRAM_URL";
+
 /// The variables that move the distro's Engram to `port`: gentle-engram
 /// reads `ENGRAM_PORT` only without an `ENGRAM_URL` (an empty one counts
 /// as none).
 fn use_port(port: u16, found: &port::Environment) -> Vec<(String, String)> {
-    let mut env = vec![("ENGRAM_PORT".to_string(), port.to_string())];
+    let mut env = vec![(PORT_ENV.to_string(), port.to_string())];
     if found.url.is_some() {
-        env.push(("ENGRAM_URL".to_string(), String::new()));
+        env.push((URL_ENV.to_string(), String::new()));
     }
     env
 }
@@ -249,5 +252,28 @@ fn save(distro: &str, saved: Option<Saved>) {
     let next: Value = port::with_saved(ports.as_ref(), distro, saved);
     if let Err(err) = crate::shared::themes::write_key(&path, port::KEY, next) {
         eprintln!("gentle-shell-gpui: could not save {distro}'s Engram port: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_desktop_port_plan_is_a_valid_server_launch() {
+        for url in [None, Some("http://127.0.0.1:7437".into())] {
+            let found = port::Environment {
+                url,
+                ..Default::default()
+            };
+            let launch = pi_rpc::remote::relay::Launch {
+                env: use_port(7438, &found),
+                ..Default::default()
+            };
+            assert_eq!(
+                pi_rpc::remote::relay::Launch::parse(&launch.to_json()).unwrap(),
+                launch
+            );
+        }
     }
 }
